@@ -1,29 +1,24 @@
-
 import os
 import secrets
 from io import BytesIO
 
 from fastapi import FastAPI, UploadFile, File, Header, HTTPException
-from PIL import Image
-from ultralytics import YOLO
+from PIL import Image, UnidentifiedImageError
 
-app = FastAPI(title="CoC Strategy Helper AI")
+app = FastAPI(title="CoC Strategy Helper AI", version="0.1.0")
 
 API_KEY = os.environ.get("API_KEY", "")
-MODEL_PATH = os.environ.get("MODEL_PATH", "best.pt")
-
-if not API_KEY:
-    raise RuntimeError("Set API_KEY environment variable")
-
-if not os.path.exists(MODEL_PATH):
-    raise RuntimeError("Model file best.pt was not found")
-
-model = YOLO(MODEL_PATH)
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_loaded": True}
+    return {
+        "status": "ok",
+        "service": "CoC Strategy Helper AI",
+        "vision_ai_configured": False,
+        "message": "Server is running; vision AI provider is not connected yet."
+    }
 
 
 @app.post("/analyze")
@@ -31,55 +26,34 @@ async def analyze(
     image: UploadFile = File(...),
     x_api_key: str = Header(default="")
 ):
+    if not API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Server API_KEY is not configured."
+        )
+
     if not secrets.compare_digest(x_api_key, API_KEY):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
-    if image.content_type not in ("image/png", "image/jpeg"):
-        raise HTTPException(status_code=415, detail="Only PNG and JPEG are supported")
+    if image.content_type not in ("image/png", "image/jpeg", "image/webp"):
+        raise HTTPException(
+            status_code=415,
+            detail="Only PNG, JPEG and WebP images are supported."
+        )
 
-    raw = await image.read(12 * 1024 * 1024 + 1)
-
-    if len(raw) > 12 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Image is too large")
+    raw = await image.read(MAX_IMAGE_BYTES + 1)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image is too large.")
 
     try:
         picture = Image.open(BytesIO(raw)).convert("RGB")
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid image")
-
-    width, height = picture.size
-
-    results = model.predict(
-        source=picture,
-        imgsz=960,
-        conf=0.35,
-        verbose=False
-    )
-
-    detections = []
-
-    for result in results:
-        for box in result.boxes:
-            class_id = int(box.cls[0].item())
-            confidence = float(box.conf[0].item())
-            x1, y1, x2, y2 = box.xyxy[0].tolist()
-
-            detections.append({
-                "class_id": class_id,
-                "label": str(model.names[class_id]),
-                "confidence": round(confidence, 4),
-                "box": {
-                    "x1": round(x1 / width, 5),
-                    "y1": round(y1 / height, 5),
-                    "x2": round(x2 / width, 5),
-                    "y2": round(y2 / height, 5)
-                }
-            })
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(status_code=400, detail="Invalid image file.")
 
     return {
-        "success": True,
-        "image_width": width,
-        "image_height": height,
-        "count": len(detections),
-        "detections": detections
+        "success": False,
+        "status": "ai_not_configured",
+        "image_width": picture.width,
+        "image_height": picture.height,
+        "message": "Image received successfully. Connect a vision AI provider to analyze the base."
     }
