@@ -1,5 +1,5 @@
 fastapi
 uvicorn[standard]
-ultralytics
 pillow
 python-multipart
+httpx
