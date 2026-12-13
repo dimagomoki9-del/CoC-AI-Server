@@ -1,19 +1,32 @@
 import os
-import secrets
+import json
 import base64
-import asyncio
 from io import BytesIO
 
 import httpx
+import firebase_admin
+from firebase_admin import auth, credentials
 from fastapi import FastAPI, UploadFile, File, Header, HTTPException
 from PIL import Image, UnidentifiedImageError
 
-app = FastAPI(title="CoC Strategy Helper AI", version="0.2.0")
+app = FastAPI(title="CoC Strategy Helper AI", version="0.3.0")
 
-API_KEY = os.environ.get("API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+FIREBASE_SERVICE_ACCOUNT_JSON = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
+
+firebase_app = None
+firebase_config_error = None
+
+if FIREBASE_SERVICE_ACCOUNT_JSON:
+    try:
+        service_account_info = json.loads(FIREBASE_SERVICE_ACCOUNT_JSON)
+        firebase_credential = credentials.Certificate(service_account_info)
+        firebase_app = firebase_admin.initialize_app(firebase_credential)
+    except Exception:
+        firebase_config_error = "Firebase Admin credentials could not be initialized."
+
 
 PROMPT = """
 You are an assistant for Clash of Clans strategy. Analyze this game base screenshot.
@@ -40,26 +53,41 @@ def root():
 
 @app.get("/health")
 def health():
-    configured = bool(GEMINI_API_KEY)
     return {
         "status": "ok",
         "service": "CoC Strategy Helper AI",
-        "vision_ai_configured": configured,
-        "vision_model": GEMINI_MODEL if configured else None,
-        "message": "Vision AI is ready." if configured else
-                   "Server is running; add GEMINI_API_KEY in Render to enable image analysis."
+        "vision_ai_configured": bool(GEMINI_API_KEY),
+        "vision_model": GEMINI_MODEL if GEMINI_API_KEY else None,
+        "firebase_auth_configured": firebase_app is not None,
+        "message": "Vision AI and Firebase authentication are ready."
+        if GEMINI_API_KEY and firebase_app
+        else "Server is running; configure missing server environment variables."
     }
+
+
+def verify_firebase_token(authorization: str) -> dict:
+    if firebase_app is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Firebase authentication is not configured on the server."
+        )
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Firebase ID token.")
+    token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing Firebase ID token.")
+    try:
+        return auth.verify_id_token(token, app=firebase_app, check_revoked=True)
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid or expired Firebase ID token.")
 
 
 @app.post("/analyze")
 async def analyze(
     image: UploadFile = File(...),
-    x_api_key: str = Header(default="")
+    authorization: str = Header(default="")
 ):
-    if not API_KEY:
-        raise HTTPException(status_code=503, detail="Server API_KEY is not configured.")
-    if not secrets.compare_digest(x_api_key, API_KEY):
-        raise HTTPException(status_code=401, detail="Invalid API key")
+    decoded_token = verify_firebase_token(authorization)
 
     mime = image.content_type or ""
     if mime not in ("image/png", "image/jpeg", "image/webp"):
